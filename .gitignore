@@ -1,0 +1,38 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Testing & Coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Build artifacts & Packaging
+build/
+dist/
+*.egg-info/
+
+# Project output files & videos
+output/
+*.mp4
+output_*.jpg
+tracked_*.jpg
+
+# MediaPipe model binaries (auto-downloaded at runtime by ensure_model_exists)
+models/*.tflite
+models/*.task
+!models/.gitkeep
+
+# OS / Editor files
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
