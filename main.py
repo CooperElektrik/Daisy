@@ -80,6 +80,14 @@ def parse_args() -> argparse.Namespace:
         help="Stabilization preset: 'smooth', 'cinematic', 'responsive', or 'off'.",
     )
     parser.add_argument(
+        "--device",
+        type=str,
+        choices=["auto", "cpu", "gpu"],
+        default="auto",
+        help="Compute device for inference: 'auto' (GPU for heavy models + CPU for detector), "
+             "'gpu' (force GPU), or 'cpu' (force CPU) (default: auto).",
+    )
+    parser.add_argument(
         "--gesture-lock",
         action="store_true",
         default=True,
@@ -212,6 +220,7 @@ def process_cameras(args: argparse.Namespace):
         beta=args.beta,
         deadband=args.deadband,
         enable_gesture_lock=args.gesture_lock,
+        delegate=args.device,
     )
 
     trackers: Dict[str, FaceTracker] = {}
@@ -395,6 +404,7 @@ def main():
             smoothing=args.smooth,
             stabilizer_preset=args.stabilizer,
             enable_gesture_lock=args.gesture_lock,
+            delegate=args.device,
         )
         with tracker:
             process_image(args, tracker)

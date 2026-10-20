@@ -64,16 +64,45 @@ class HandDetector:
         max_num_hands: int = 6,
         min_detection_confidence: float = 0.5,
         min_presence_confidence: float = 0.5,
+        delegate: str = "auto",
     ):
         self.model_path = ensure_hand_model_exists(model_path)
-        options = HandLandmarkerOptions(
-            base_options=BaseOptions(model_asset_path=str(self.model_path)),
-            running_mode=RunningMode.IMAGE,
-            num_hands=max_num_hands,
-            min_hand_detection_confidence=min_detection_confidence,
-            min_hand_presence_confidence=min_presence_confidence,
+        self.delegate_request = delegate.lower()
+
+        # Attempt GPU acceleration if requested or in auto mode
+        delegate_enum = (
+            BaseOptions.Delegate.GPU
+            if self.delegate_request in ("gpu", "auto")
+            else BaseOptions.Delegate.CPU
         )
-        self.landmarker = HandLandmarker.create_from_options(options)
+
+        try:
+            options = HandLandmarkerOptions(
+                base_options=BaseOptions(
+                    model_asset_path=str(self.model_path),
+                    delegate=delegate_enum,
+                ),
+                running_mode=RunningMode.IMAGE,
+                num_hands=max_num_hands,
+                min_hand_detection_confidence=min_detection_confidence,
+                min_hand_presence_confidence=min_presence_confidence,
+            )
+            self.landmarker = HandLandmarker.create_from_options(options)
+            self.actual_delegate = "gpu" if delegate_enum == BaseOptions.Delegate.GPU else "cpu"
+        except Exception as e:
+            # Graceful fallback to CPU
+            options = HandLandmarkerOptions(
+                base_options=BaseOptions(
+                    model_asset_path=str(self.model_path),
+                    delegate=BaseOptions.Delegate.CPU,
+                ),
+                running_mode=RunningMode.IMAGE,
+                num_hands=max_num_hands,
+                min_hand_detection_confidence=min_detection_confidence,
+                min_hand_presence_confidence=min_presence_confidence,
+            )
+            self.landmarker = HandLandmarker.create_from_options(options)
+            self.actual_delegate = "cpu"
 
     def close(self):
         if hasattr(self, "landmarker") and self.landmarker is not None:

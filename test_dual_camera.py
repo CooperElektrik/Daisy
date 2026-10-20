@@ -1,8 +1,11 @@
 """
-Unit and integration tests for Dual Camera tracking, gesture triggers, and master/follower logic.
+Unit and integration tests for Dual Camera tracking, gesture triggers, Visual Re-ID,
+and Automatic Master Handoff.
 """
 
+from pathlib import Path
 import math
+import cv2
 import numpy as np
 import pytest
 
@@ -10,6 +13,16 @@ from trajectory_gestures import HandTrajectory, DualCameraGestureRecognizer, Ges
 from dual_camera import DualCameraCoordinator, CameraState
 from face_tracker import FaceTrackResult, SubjectTrack
 from stabilizer import FaceTrackStabilizer
+from reid import AppearanceReID
+
+
+@pytest.fixture(scope="session")
+def sample_image():
+    img_path = Path(__file__).parent / "sample_face.jpg"
+    assert img_path.is_file(), f"Sample image not found at {img_path}"
+    img = cv2.imread(str(img_path))
+    assert img is not None
+    return img
 
 
 def test_single_camera_is_always_master_and_engaged():
@@ -23,7 +36,6 @@ def test_single_camera_is_always_master_and_engaged():
     assert cam.is_master is True
     assert cam.is_single_cam is True
 
-    # Attempt to disengage via gesture event
     event = GestureEvent(
         action="DISENGAGE_RIGHT",
         hand="right",
@@ -43,9 +55,6 @@ def test_dual_camera_right_engage_l_stroke():
     coord = DualCameraCoordinator(num_cameras=2)
     coord.cameras["right"].is_engaged = False
 
-    # Simulate right hand L-shape: UP then RIGHT
-    # Upward leg: (100, 200) -> (100, 100)
-    # Rightward leg: (100, 100) -> (180, 100)
     t = 0.0
     pts = []
     for i in range(6):
@@ -84,8 +93,6 @@ def test_dual_camera_right_engage_master_with_left_still():
     rec = DualCameraGestureRecognizer()
     event = None
 
-    # Right hand: L-stroke (UP then RIGHT)
-    # Left hand: held still at (40, 90) above chest level (120)
     for i in range(6):
         t += 0.05
         ev = rec.update(
@@ -119,10 +126,7 @@ def test_dual_camera_right_engage_master_with_left_still():
 
 
 def test_dual_camera_right_disengage_circle():
-    """
-    Verify right hand counter-clockwise circle (person) / clockwise (camera)
-    disengages right camera and releases master.
-    """
+    """Verify right hand circle disengages right camera and releases master."""
     coord = DualCameraCoordinator(num_cameras=2)
     coord.cameras["right"].is_engaged = True
     coord.cameras["right"].is_master = True
@@ -131,8 +135,6 @@ def test_dual_camera_right_disengage_circle():
     t = 0.0
     event = None
 
-    # Clockwise circle in camera coordinates (y down):
-    # (cx + r*cos(a), cy + r*sin(a))
     angles = np.linspace(0, 2.2 * math.pi, 20)
     for a in angles:
         t += 0.05
@@ -151,7 +153,6 @@ def test_dual_camera_right_disengage_circle():
     assert event.action == "DISENGAGE_RIGHT"
 
     coord.handle_gesture_event(event)
-    # Right camera is now disengaged and master status released
     assert coord.cameras["right"].is_engaged is False
     assert coord.cameras["right"].is_master is False
 
@@ -161,7 +162,6 @@ def test_dual_camera_left_engage_and_disengage():
     coord = DualCameraCoordinator(num_cameras=2)
     rec = DualCameraGestureRecognizer()
 
-    # 1. Engage Left Camera: Mirror L-shape (UP then LEFT)
     t = 0.0
     event_engage = None
     for i in range(6):
@@ -190,8 +190,7 @@ def test_dual_camera_left_engage_and_disengage():
     coord.handle_gesture_event(event_engage)
     assert coord.cameras["left"].is_engaged is True
 
-    # 2. Disengage Left Camera: Clockwise circle (person) / Counter-clockwise (camera)
-    t += 1.5  # past cooldown
+    t += 1.5
     event_disengage = None
     angles = np.linspace(0, -2.2 * math.pi, 20)
     for a in angles:
@@ -213,53 +212,128 @@ def test_dual_camera_left_engage_and_disengage():
     assert coord.cameras["left"].is_engaged is False
 
 
-def test_master_follower_synchronization():
-    """Verify follower camera synchronizes target to match master's subject."""
+def test_appearance_reid_signature(sample_image):
+    """Verify AppearanceReID extracts discriminative signatures."""
+    reid = AppearanceReID()
+    bbox = (197, 221, 160, 160)
+
+    sig1 = reid.extract_signature(sample_image, bbox)
+    assert sig1 is not None
+    assert len(sig1) == 16 * 8 * 2  # Face + Torso histograms
+
+    # Same person with minor shift
+    sig2 = reid.extract_signature(sample_image, (200, 223, 155, 155))
+    sim_same = reid.compare(sig1, sig2)
+    assert sim_same > 0.85
+
+    # Completely different image
+    dummy = np.zeros_like(sample_image)
+    sig_dummy = reid.extract_signature(dummy, bbox)
+    sim_diff = reid.compare(sig1, sig_dummy)
+    assert sim_diff < 0.15
+
+
+def test_master_follower_synchronization_with_reid(sample_image):
+    """Verify follower camera synchronizes target using Visual Re-ID signature."""
     coord = DualCameraCoordinator(num_cameras=2)
     coord.cameras["left"].is_master = True
     coord.cameras["left"].is_engaged = True
     coord.cameras["right"].is_master = False
     coord.cameras["right"].is_engaged = True
 
-    # Master (Left) is tracking Subject #1 at (320, 240) in 640x480 (norm: 0.5, 0.5)
-    dummy_frame = np.zeros((480, 640, 3), dtype=np.uint8)
-    coord.cameras["left"].last_frame = dummy_frame
-    coord.cameras["right"].last_frame = dummy_frame
-
+    # Master (Left) is viewing sample_face.jpg
+    coord.cameras["left"].last_frame = sample_image
     coord.cameras["left"].last_result = FaceTrackResult(
         found=True,
-        x=320,
-        y=240,
-        norm_x=0.5,
-        norm_y=0.5,
+        x=277,
+        y=301,
+        norm_x=0.54,
+        norm_y=0.58,
+        bbox=(197, 221, 160, 160),
         subject_id=1,
     )
 
-    # Follower (Right) sees two subjects: Subject #1 at (310, 245) and Subject #2 at (100, 100)
+    # Follower (Right) also views sample_face.jpg with two candidates:
+    # Subject #1 (matching sample face) and Subject #2 (black rectangle dummy)
     stab1 = FaceTrackStabilizer()
     stab2 = FaceTrackStabilizer()
-    subj1 = SubjectTrack(id=1, bbox=(260, 190, 100, 100), target=(310, 245), confidence=0.9, keypoints={}, stabilizer=stab1)
-    subj2 = SubjectTrack(id=2, bbox=(50, 50, 100, 100), target=(100, 100), confidence=0.9, keypoints={}, stabilizer=stab2)
+    subj1 = SubjectTrack(id=1, bbox=(197, 221, 160, 160), target=(277, 301), confidence=0.9, keypoints={}, stabilizer=stab1)
+    subj2 = SubjectTrack(id=2, bbox=(10, 10, 50, 50), target=(35, 35), confidence=0.9, keypoints={}, stabilizer=stab2)
 
+    coord.cameras["right"].last_frame = sample_image
     coord.cameras["right"].last_result = FaceTrackResult(
         found=True,
-        x=100,
-        y=100,
-        all_subjects=[subj1, subj2],
-        subject_id=2,  # Originally defaulted to Subject #2
+        x=35,
+        y=35,
+        all_subjects=[subj2, subj1],
+        subject_id=2,  # Originally pointing at Subject #2
     )
 
-    # Run synchronization
-    coord.synchronize_follower(
+    coord.synchronize_and_handoff(
         master_state=coord.cameras["left"],
         follower_state=coord.cameras["right"],
+        current_time=1.0,
     )
 
-    # Follower should have locked onto Subject #1 because it matches Master's normalized position
+    # Follower should have re-identified and locked onto Subject #1
     assert coord.cameras["right"].last_result.subject_id == 1
-    assert coord.cameras["right"].last_result.x == 310
-    assert coord.cameras["right"].last_result.y == 245
     assert coord.cameras["right"].last_result.is_locked is True
+
+
+def test_automatic_master_handoff(sample_image):
+    """
+    Verify automatic master handoff:
+    When Master loses subject (moves out of Master's FoV),
+    Follower detects the matching subject and automatically promotes to MASTER!
+    """
+    coord = DualCameraCoordinator(num_cameras=2)
+    coord.cameras["left"].is_master = True
+    coord.cameras["left"].is_engaged = True
+    coord.cameras["right"].is_master = False
+    coord.cameras["right"].is_engaged = True
+
+    # Step 1: Master previously had sight of sample face and saved signature
+    coord.cameras["left"].last_frame = sample_image
+    coord.cameras["left"].last_result = FaceTrackResult(
+        found=True,
+        x=277,
+        y=301,
+        bbox=(197, 221, 160, 160),
+        subject_id=1,
+    )
+    coord.synchronize_and_handoff(
+        master_state=coord.cameras["left"],
+        follower_state=coord.cameras["right"],
+        current_time=1.0,
+    )
+    assert coord.target_signature is not None
+
+    # Step 2: Subject EXITS Master's FoV -> Master now reports found=False
+    coord.cameras["left"].last_result = FaceTrackResult(found=False)
+
+    # Follower (Right) now sees the subject!
+    stab = FaceTrackStabilizer()
+    subj = SubjectTrack(id=5, bbox=(197, 221, 160, 160), target=(277, 301), confidence=0.9, keypoints={}, stabilizer=stab)
+    coord.cameras["right"].last_frame = sample_image
+    coord.cameras["right"].last_result = FaceTrackResult(
+        found=True,
+        all_subjects=[subj],
+        subject_id=5,
+    )
+
+    # Step 3: Run synchronization -> Triggers Automatic Master Handoff!
+    coord.synchronize_and_handoff(
+        master_state=coord.cameras["left"],
+        follower_state=coord.cameras["right"],
+        current_time=2.0,
+    )
+
+    # Right Camera MUST be promoted to MASTER!
+    assert coord.cameras["right"].is_master is True
+    # Left Camera MUST be demoted to FOLLOWER!
+    assert coord.cameras["left"].is_master is False
+    assert coord.cameras["right"].last_result.is_locked is True
+    assert "PROMOTED TO MASTER" in coord.cameras["right"].last_result.gesture_status
 
 
 def test_side_by_side_rendering():
@@ -269,6 +343,5 @@ def test_side_by_side_rendering():
     frame_r = np.ones((480, 640, 3), dtype=np.uint8) * 100
 
     composite = coord.render_side_by_side({"left": frame_l, "right": frame_r})
-    # Left (640) + Divider (4) + Right (640) = 1284 width
     assert composite.shape[0] == 480
     assert composite.shape[1] == 1284

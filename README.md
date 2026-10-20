@@ -19,9 +19,10 @@ Supports **Dual Camera Tracking** with independent engage/disengage states, **Ma
 | **Left Camera** | **ENGAGE AS MASTER** | Left hand **mirror L-shape** while **Right hand is held still** | Left camera becomes Master; Right camera follows |
 | **Left Camera** | **DISENGAGE** | Left hand moves in a **clockwise circle** (person's POV) | Counter-clockwise to camera. Disengages left camera and releases master |
 
-### 2. Master / Follower Behavior
+### 2. Master / Follower Behavior & Automatic Handoff
 - **Master Camera**: The primary tracking camera.
-- **Follower Camera**: When one camera is designated as Master, the second camera automatically aligns its tracking target to the **same subject** as the Master.
+- **Follower Camera & Visual Re-ID**: When one camera is designated as Master, it extracts a normalized HSV visual appearance signature (face + clothing). The Follower camera scans incoming subjects and automatically locks onto the matching person.
+- **Automatic Master Handoff**: If the subject exits the Master camera's Field of View (FoV) and enters/is in the Follower camera's FoV, the Follower **automatically promotes to MASTER**, keeping tracking seamless without breaking.
 - **Disengaging Master**: Executing the normal disengage circle gesture on the Master disengages that camera and releases its Master status.
 
 ### 3. Single Camera Rule
@@ -94,6 +95,7 @@ Test all dual-camera gestures and master/follower dynamics using a single webcam
 | `--camera INDEX` | Primary webcam index (single camera mode) | `0` |
 | `--cameras LEFT RIGHT` | Dual webcam device indices (e.g. `--cameras 0 1`) | `None` |
 | `--virtual-dual` | Simulate dual cameras from 1 webcam | `False` |
+| `--device DELEGATE` | Compute acceleration: `auto` (hybrid GPU/CPU), `gpu`, or `cpu` | `auto` |
 | `--target MODE` | Target point: `center`, `nose`, or `eyes_center` | `center` |
 | `--stabilizer PRESET` | `smooth`, `cinematic`, `responsive`, or `off` | `smooth` |
 | `--gesture-lock` | Enable 2-hands-up / cover-face subject locking | `True` |

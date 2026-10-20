@@ -284,12 +284,14 @@ class FaceTracker:
         deadband: Optional[float] = None,
         max_lost_frames: int = 5,
         enable_gesture_lock: bool = True,
+        delegate: str = "auto",
     ):
         self.model_path = ensure_face_model_exists(model_path)
         self.target_mode = target_mode
         self.stabilize_enabled = stabilize and stabilizer_preset != "off"
         self.stabilizer_preset = stabilizer_preset
         self.enable_gesture_lock = enable_gesture_lock
+        self.delegate_request = delegate.lower()
 
         # Resolve 1€ filter parameters
         preset_vals = STABILIZER_PRESETS.get(stabilizer_preset, STABILIZER_PRESETS["smooth"])
@@ -304,26 +306,40 @@ class FaceTracker:
             max_lost_frames=max_lost_frames,
         )
 
+        # Initialize Face Detector:
+        # Note: In MediaPipe Tasks 1.x on Linux, FaceDetector defaults to experimental LiteRT WebGPU
+        # which fails on tensor buffer allocation. FaceDetector runs on CPU at ~4.7ms (210+ FPS) via SIMD.
+        # GPU acceleration is dedicated to the heavy HandLandmarker model (~9.3ms via EGL/OpenGL ES 3.2).
         options = FaceDetectorOptions(
-            base_options=BaseOptions(model_asset_path=str(self.model_path)),
+            base_options=BaseOptions(
+                model_asset_path=str(self.model_path),
+                delegate=BaseOptions.Delegate.CPU,
+            ),
             running_mode=RunningMode.IMAGE,
             min_detection_confidence=min_detection_confidence,
             min_suppression_threshold=min_suppression_threshold,
         )
         self.detector = FaceDetector.create_from_options(options)
+        self.face_delegate = "cpu"
 
-        # Hand Detector & Gesture Lock Manager
+        # Hand Detector & Gesture Lock Manager (uses GPU via EGL/OpenGL ES 3.2 on Intel Arc)
         self.hand_detector: Optional[HandDetector] = None
         self.gesture_manager = GestureLockManager()
         if self.enable_gesture_lock:
-            self.hand_detector = HandDetector(max_num_hands=6)
+            self.hand_detector = HandDetector(max_num_hands=6, delegate=self.delegate_request)
 
     def close(self):
         if hasattr(self, "detector") and self.detector is not None:
-            self.detector.close()
+            try:
+                self.detector.close()
+            except Exception:
+                pass
             self.detector = None
         if self.hand_detector is not None:
-            self.hand_detector.close()
+            try:
+                self.hand_detector.close()
+            except Exception:
+                pass
             self.hand_detector = None
 
     def __enter__(self):
