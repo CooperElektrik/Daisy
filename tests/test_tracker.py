@@ -2,35 +2,26 @@
 Unit and integration tests for FaceTracker and gesture subject locking.
 """
 
-from pathlib import Path
-import cv2
 import numpy as np
 import pytest
 
-from face_tracker import FaceTracker, FaceTrackResult, ensure_model_exists
-from gesture_lock import HandInfo
-
-
-@pytest.fixture(scope="session")
-def sample_image():
-    """Load sample image containing a face for testing."""
-    img_path = Path(__file__).parent / "sample_face.jpg"
-    assert img_path.is_file(), f"Sample image not found at {img_path}"
-    img = cv2.imread(str(img_path))
-    assert img is not None, "Failed to decode sample image"
-    return img
-
-
-@pytest.fixture(scope="session")
-def blank_image():
-    """Create a black 640x480 test image with no face."""
-    return np.zeros((480, 640, 3), dtype=np.uint8)
+from face_tracker import (
+    FaceTracker,
+    FaceTrackResult,
+    ensure_face_model_exists,
+    ensure_model_exists,
+    HandInfo,
+)
 
 
 def test_ensure_model_exists():
-    path = ensure_model_exists()
+    path = ensure_face_model_exists()
     assert path.is_file()
     assert path.stat().st_size > 50_000
+
+    # Test backward compatibility alias
+    alias_path = ensure_model_exists()
+    assert alias_path == path
 
 
 def test_tracker_context_manager():

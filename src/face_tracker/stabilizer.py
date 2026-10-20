@@ -14,6 +14,13 @@ import math
 import time
 from typing import Dict, Optional, Tuple
 
+STABILIZER_PRESETS: Dict[str, Tuple[float, float, float]] = {
+    "smooth": (0.6, 0.03, 1.2),
+    "cinematic": (0.2, 0.01, 2.0),
+    "responsive": (1.5, 0.08, 0.5),
+    "off": (0.0, 0.0, 0.0),
+}
+
 
 class OneEuroFilter:
     """

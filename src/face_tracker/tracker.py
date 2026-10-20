@@ -1,5 +1,5 @@
 """
-Face Tracker module using MediaPipe Tasks Vision FaceDetector and HandLandmarker.
+Core Face Tracker module using MediaPipe Tasks Vision FaceDetector and HandLandmarker.
 Features:
 - Multi-subject tracking with persistent subject IDs (#1, #2, ...).
 - Advanced 1€ Filter and Bounding-Box stabilization.
@@ -29,14 +29,13 @@ from mediapipe.tasks.python.vision import (
     RunningMode,
 )
 
-from stabilizer import FaceTrackStabilizer
-from gesture_lock import HandDetector, GestureLockManager, HandInfo
+from .stabilizer import FaceTrackStabilizer, STABILIZER_PRESETS
+from .gesture_lock import HandDetector, GestureLockManager, HandInfo
 
 DEFAULT_FACE_MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/face_detector/"
     "blaze_face_short_range/float16/1/blaze_face_short_range.tflite"
 )
-DEFAULT_FACE_MODEL_PATH = Path(__file__).parent / "models" / "blaze_face_short_range.tflite"
 
 KEYPOINT_NAMES = [
     "right_eye",
@@ -47,19 +46,20 @@ KEYPOINT_NAMES = [
     "left_ear",
 ]
 
-STABILIZER_PRESETS = {
-    "smooth": (0.6, 0.03, 1.2),
-    "cinematic": (0.2, 0.01, 2.0),
-    "responsive": (1.5, 0.08, 0.5),
-    "off": (0.0, 0.0, 0.0),
-}
-
 
 def ensure_face_model_exists(
-    model_path: str | Path = DEFAULT_FACE_MODEL_PATH,
+    model_path: Optional[str | Path] = None,
     url: str = DEFAULT_FACE_MODEL_URL,
 ) -> Path:
-    path = Path(model_path)
+    """Ensure the MediaPipe face detector model file exists."""
+    if model_path is not None:
+        path = Path(model_path)
+    else:
+        cwd_model = Path.cwd() / "models" / "blaze_face_short_range.tflite"
+        if cwd_model.is_file():
+            return cwd_model
+        path = Path.home() / ".cache" / "mediapipe-models" / "blaze_face_short_range.tflite"
+
     if not path.is_file():
         path.parent.mkdir(parents=True, exist_ok=True)
         print(f"Downloading MediaPipe face detection model to {path}...")
@@ -68,7 +68,6 @@ def ensure_face_model_exists(
     return path
 
 
-# Backward compatibility alias
 ensure_model_exists = ensure_face_model_exists
 
 
@@ -140,7 +139,6 @@ class MultiSubjectManager:
         matched_track_ids = set()
         matched_det_indices = set()
 
-        # Distance-based greedy assignment
         if self.tracks and raw_detections:
             candidates = []
             for det_idx, det in enumerate(raw_detections):
@@ -166,10 +164,8 @@ class MultiSubjectManager:
                     track.lost_frames = 0
                     track.is_locked = (tid == locked_id)
 
-                    # Calculate raw target point
                     raw_target = self._calc_target(det["bbox"], det["keypoints"], target_mode)
 
-                    # Stabilize
                     is_tr, sx, sy, sbbox, conf, skps = track.stabilizer.stabilize(
                         found=True,
                         raw_x=raw_target[0],
@@ -185,7 +181,6 @@ class MultiSubjectManager:
                     track.keypoints = skps
                     track.is_coasting = False
 
-        # Create new tracks for unmatched detections
         for det_idx, det in enumerate(raw_detections):
             if det_idx not in matched_det_indices:
                 sid = self.next_subject_id
@@ -219,7 +214,6 @@ class MultiSubjectManager:
                     is_coasting=False,
                 )
 
-        # Handle unmatched tracks (coasting / track loss)
         dead_tracks = []
         for tid, track in self.tracks.items():
             if tid not in matched_track_ids and tid in self.tracks:
@@ -272,7 +266,7 @@ class FaceTracker:
 
     def __init__(
         self,
-        model_path: str | Path = DEFAULT_FACE_MODEL_PATH,
+        model_path: Optional[str | Path] = None,
         min_detection_confidence: float = 0.5,
         min_suppression_threshold: float = 0.3,
         target_mode: str = "center",
@@ -293,7 +287,6 @@ class FaceTracker:
         self.enable_gesture_lock = enable_gesture_lock
         self.delegate_request = delegate.lower()
 
-        # Resolve 1€ filter parameters
         preset_vals = STABILIZER_PRESETS.get(stabilizer_preset, STABILIZER_PRESETS["smooth"])
         self.c_min = min_cutoff if min_cutoff is not None else preset_vals[0]
         self.b_val = beta if beta is not None else preset_vals[1]
@@ -306,10 +299,6 @@ class FaceTracker:
             max_lost_frames=max_lost_frames,
         )
 
-        # Initialize Face Detector:
-        # Note: In MediaPipe Tasks 1.x on Linux, FaceDetector defaults to experimental LiteRT WebGPU
-        # which fails on tensor buffer allocation. FaceDetector runs on CPU at ~4.7ms (210+ FPS) via SIMD.
-        # GPU acceleration is dedicated to the heavy HandLandmarker model (~9.3ms via EGL/OpenGL ES 3.2).
         options = FaceDetectorOptions(
             base_options=BaseOptions(
                 model_asset_path=str(self.model_path),
@@ -322,7 +311,6 @@ class FaceTracker:
         self.detector = FaceDetector.create_from_options(options)
         self.face_delegate = "cpu"
 
-        # Hand Detector & Gesture Lock Manager (uses GPU via EGL/OpenGL ES 3.2 on Intel Arc)
         self.hand_detector: Optional[HandDetector] = None
         self.gesture_manager = GestureLockManager()
         if self.enable_gesture_lock:
@@ -353,21 +341,17 @@ class FaceTracker:
         self.gesture_manager.unlock()
 
     def unlock_subject(self):
-        """Force unlock any locked subject."""
         self.gesture_manager.unlock()
 
     def lock_subject(self, subject_id: int):
-        """Force lock onto a specific subject ID."""
         self.gesture_manager.lock_subject(subject_id)
 
     def track(self, frame: np.ndarray, timestamp: Optional[float] = None) -> FaceTrackResult:
-        """Process a frame, detect faces & hands, handle gestures, and return tracking result."""
         now = timestamp if timestamp is not None else time.time()
         h, w, _ = frame.shape
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
 
-        # 1. Detect faces
         detection_result = self.detector.detect(mp_image)
         raw_detections: List[Dict[str, Any]] = []
 
@@ -395,18 +379,15 @@ class FaceTracker:
                     "area": bw * bh,
                 })
 
-        # 2. Detect hands (if gesture lock enabled)
         hands: List[HandInfo] = []
         if self.enable_gesture_lock and self.hand_detector is not None:
             hands = self.hand_detector.detect(frame)
 
-        # 3. Update Multi-Subject Tracking
         locked_id = self.gesture_manager.locked_subject_id
         active_subjects = self.multi_manager.update(
             raw_detections, self.target_mode, locked_id, now
         )
 
-        # 4. Update Gesture Lock State Machine
         gesture_status = "GESTURE LOCK DISABLED"
         if self.enable_gesture_lock:
             subject_tuples = [(s.id, s.bbox) for s in active_subjects]
@@ -420,8 +401,6 @@ class FaceTracker:
                 hands=hands,
             )
 
-        # 5. Determine Primary Subject to Point At
-        # Priority: Locked Subject > Largest/Closest Subject
         primary: Optional[SubjectTrack] = None
         if locked_id is not None:
             for s in active_subjects:
@@ -430,7 +409,6 @@ class FaceTracker:
                     break
 
         if primary is None:
-            # Default to largest face area
             primary = max(active_subjects, key=lambda s: s.bbox[2] * s.bbox[3])
 
         tx, ty = primary.target
@@ -469,17 +447,14 @@ class FaceTracker:
         show_hands: bool = True,
         fps: Optional[float] = None,
     ) -> np.ndarray:
-        """Draw visual pointer, multi-subject boxes, lock status, and HUD."""
         annotated = frame.copy()
         h, w, _ = annotated.shape
 
-        # 1. Draw detected hands skeleton/dots
         if show_hands and result.hands:
             for hand in result.hands:
                 hx, hy, hw, hh = hand.bbox
                 cv2.circle(annotated, hand.center, 6, (0, 255, 200), -1, cv2.LINE_AA)
                 cv2.circle(annotated, hand.wrist, 4, (255, 100, 0), -1, cv2.LINE_AA)
-                # Draw thumb and finger tips
                 for tip_idx in [4, 8, 12, 16, 20]:
                     if tip_idx < len(hand.landmarks):
                         cv2.circle(annotated, hand.landmarks[tip_idx], 3, (0, 255, 100), -1, cv2.LINE_AA)
@@ -494,25 +469,23 @@ class FaceTracker:
                 )
             return annotated
 
-        # 2. Draw all active subjects
         if show_bbox:
             for s in result.all_subjects:
                 is_primary = (s.id == result.subject_id)
                 bx, by, bw, bh = s.bbox
 
                 if s.id == result.subject_id and result.is_locked:
-                    color = (0, 215, 255)  # Bright Gold for Locked
+                    color = (0, 215, 255)
                     label = f"LOCKED #{s.id}"
                 elif is_primary:
-                    color = (0, 255, 127)  # Vibrant Green for Selected
+                    color = (0, 255, 127)
                     label = f"SUBJECT #{s.id}"
                 else:
-                    color = (130, 130, 130)  # Muted Gray for other subjects
+                    color = (130, 130, 130)
                     label = f"#{s.id}"
 
                 self._draw_sleek_bbox(annotated, bx, by, bw, bh, color=color, is_primary=is_primary)
 
-                # Subject badge above bbox
                 cv2.putText(
                     annotated,
                     label,
@@ -524,12 +497,10 @@ class FaceTracker:
                     cv2.LINE_AA,
                 )
 
-                # Keypoint dots for primary subject
                 if is_primary:
                     for kp in s.keypoints.values():
                         cv2.circle(annotated, kp, 3, (255, 200, 0), -1, cv2.LINE_AA)
 
-        # 3. Draw Target Reticle & Pointer Arrow at (x, y)
         tx, ty = result.x, result.y
         reticle_color = (0, 215, 255) if result.is_locked else (0, 255, 255)
         self._draw_reticle(annotated, tx, ty, color=reticle_color)
@@ -537,7 +508,6 @@ class FaceTracker:
         if show_arrow:
             self._draw_pointer_arrow(annotated, tx, ty, color=reticle_color)
 
-        # 4. Target coordinate label
         lock_icon = "[LOCKED] " if result.is_locked else ""
         label = f"{lock_icon}({tx}, {ty})"
         label_pos = (tx + 22, ty - 12)
@@ -546,7 +516,6 @@ class FaceTracker:
         cv2.putText(annotated, label, (lx + 1, ly + 1), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 0, 0), 3, cv2.LINE_AA)
         cv2.putText(annotated, label, (lx, ly), cv2.FONT_HERSHEY_SIMPLEX, 0.52, reticle_color, 1, cv2.LINE_AA)
 
-        # 5. Draw Lock / Unlock Progress indicators
         if result.lock_progress > 0.0 and not result.is_locked:
             self._draw_progress_meter(
                 annotated,
@@ -564,7 +533,6 @@ class FaceTracker:
                 color=(0, 100, 255),
             )
 
-        # 6. HUD Dashboard
         if show_hud:
             self._draw_hud_panel(annotated, result, fps=fps)
 
@@ -616,7 +584,6 @@ class FaceTracker:
         if is_primary:
             c_len = min(corner_len, w // 3, h // 3)
             c_thick = 3
-            # Corners
             cv2.line(img, (x, y), (x + c_len, y), color, c_thick, cv2.LINE_AA)
             cv2.line(img, (x, y), (x, y + c_len), color, c_thick, cv2.LINE_AA)
             cv2.line(img, (x + w, y), (x + w - c_len, y), color, c_thick, cv2.LINE_AA)

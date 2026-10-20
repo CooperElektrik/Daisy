@@ -7,6 +7,8 @@ Implements:
 
 from __future__ import annotations
 import math
+import os
+import sys
 import time
 import urllib.request
 from dataclasses import dataclass, field
@@ -27,15 +29,21 @@ DEFAULT_HAND_MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
     "hand_landmarker/float16/1/hand_landmarker.task"
 )
-DEFAULT_HAND_MODEL_PATH = Path(__file__).parent / "models" / "hand_landmarker.task"
 
 
 def ensure_hand_model_exists(
-    model_path: str | Path = DEFAULT_HAND_MODEL_PATH,
+    model_path: Optional[str | Path] = None,
     url: str = DEFAULT_HAND_MODEL_URL,
 ) -> Path:
     """Ensure the MediaPipe hand landmarker model file exists."""
-    path = Path(model_path)
+    if model_path is not None:
+        path = Path(model_path)
+    else:
+        cwd_model = Path.cwd() / "models" / "hand_landmarker.task"
+        if cwd_model.is_file():
+            return cwd_model
+        path = Path.home() / ".cache" / "mediapipe-models" / "hand_landmarker.task"
+
     if not path.is_file():
         path.parent.mkdir(parents=True, exist_ok=True)
         print(f"Downloading MediaPipe hand landmarker model to {path}...")
@@ -56,11 +64,11 @@ class HandInfo:
 
 
 class HandDetector:
-    """Wrapper around MediaPipe HandLandmarker."""
+    """Wrapper around MediaPipe HandLandmarker with Intel Arc GPU acceleration."""
 
     def __init__(
         self,
-        model_path: str | Path = DEFAULT_HAND_MODEL_PATH,
+        model_path: Optional[str | Path] = None,
         max_num_hands: int = 6,
         min_detection_confidence: float = 0.5,
         min_presence_confidence: float = 0.5,
@@ -69,7 +77,6 @@ class HandDetector:
         self.model_path = ensure_hand_model_exists(model_path)
         self.delegate_request = delegate.lower()
 
-        # Attempt GPU acceleration if requested or in auto mode
         delegate_enum = (
             BaseOptions.Delegate.GPU
             if self.delegate_request in ("gpu", "auto")
@@ -89,8 +96,7 @@ class HandDetector:
             )
             self.landmarker = HandLandmarker.create_from_options(options)
             self.actual_delegate = "gpu" if delegate_enum == BaseOptions.Delegate.GPU else "cpu"
-        except Exception as e:
-            # Graceful fallback to CPU
+        except Exception:
             options = HandLandmarkerOptions(
                 base_options=BaseOptions(
                     model_asset_path=str(self.model_path),
@@ -106,7 +112,10 @@ class HandDetector:
 
     def close(self):
         if hasattr(self, "landmarker") and self.landmarker is not None:
-            self.landmarker.close()
+            try:
+                self.landmarker.close()
+            except Exception:
+                pass
             self.landmarker = None
 
     def detect(self, bgr_frame: np.ndarray) -> List[HandInfo]:
@@ -166,20 +175,19 @@ class GestureLockManager:
 
     def __init__(
         self,
-        lock_required_frames: int = 7,     # ~0.25s at 30fps
-        unlock_required_frames: int = 6,   # ~0.20s at 30fps
+        lock_required_frames: int = 7,
+        unlock_required_frames: int = 6,
     ):
         self.lock_required_frames = lock_required_frames
         self.unlock_required_frames = unlock_required_frames
 
-        # State
         self.locked_subject_id: Optional[int] = None
-        self.lock_progress: float = 0.0          # 0.0 to 1.0
-        self.unlock_progress: float = 0.0        # 0.0 to 1.0
+        self.lock_progress: float = 0.0
+        self.unlock_progress: float = 0.0
         self.candidate_lock_id: Optional[int] = None
         self._lock_counter = 0
         self._unlock_counter = 0
-        self.last_gesture_event: Optional[str] = None  # e.g. "LOCKED_SUBJECT_1", "UNLOCKED"
+        self.last_gesture_event: Optional[str] = None
         self._event_timestamp: float = 0.0
 
     def is_locked(self) -> bool:
@@ -212,46 +220,30 @@ class GestureLockManager:
         face_bbox: Tuple[int, int, int, int],
         hands: List[HandInfo],
     ) -> bool:
-        """
-        Check if two hands are raised for this specific face:
-        - Both hands are elevated (wrist/center above chin/chest level).
-        - One hand is on the left, one on the right (or 2 distinct hands near the face).
-        - Hands are NOT covering the face (they are raised beside/above it).
-        """
         fx, fy, fw, fh = face_bbox
         fcx = fx + fw // 2
-        fcy = fy + fh // 2
-        chest_level = fy + int(fh * 1.5)  # Elevation ceiling: upper chest / neck
+        chest_level = fy + int(fh * 1.5)
 
         raised_hands = []
         for h in hands:
             hcx, hcy = h.center
-            # Must be within horizontal corridor of subject (shoulders width)
             if abs(hcx - fcx) > fw * 3.0:
                 continue
-
-            # Must be elevated (hand center or wrist higher than chest level)
             if hcy > chest_level and h.wrist[1] > chest_level:
                 continue
-
-            # Check overlap with face (hands covering face do NOT count as raised hands)
             if self._hand_covers_face(face_bbox, h):
                 continue
-
             raised_hands.append(h)
 
         if len(raised_hands) < 2:
             return False
 
-        # Verify separation: at least one hand to the left and one to the right,
-        # or distinct horizontal separation
         left_side = [h for h in raised_hands if h.center[0] < fcx + fw * 0.2]
         right_side = [h for h in raised_hands if h.center[0] > fcx - fw * 0.2]
 
         if left_side and right_side and (left_side[0] != right_side[0] or len(raised_hands) >= 2):
             return True
 
-        # Fallback: two distinct hands both elevated with at least some horizontal separation
         if len(raised_hands) >= 2:
             dx = abs(raised_hands[0].center[0] - raised_hands[1].center[0])
             if dx > fw * 0.6:
@@ -264,15 +256,9 @@ class GestureLockManager:
         face_bbox: Tuple[int, int, int, int],
         hand: HandInfo,
     ) -> bool:
-        """
-        Check if a hand significantly covers the face:
-        - Significant bounding box intersection
-        - OR key palm landmarks are inside the central region of the face.
-        """
         fx, fy, fw, fh = face_bbox
         hx, hy, hw, hh = hand.bbox
 
-        # Compute intersection rectangle
         ix1 = max(fx, hx)
         iy1 = max(fy, hy)
         ix2 = min(fx + fw, hx + hw)
@@ -283,18 +269,15 @@ class GestureLockManager:
             hand_area = max(1, hw * hh)
             face_area = max(1, fw * fh)
 
-            # Intersection ratio
             ratio_hand = intersection_area / hand_area
             ratio_face = intersection_area / face_area
 
             if ratio_hand > 0.35 or ratio_face > 0.25:
                 return True
 
-        # Check if hand landmarks (middle MCP landmark 9 or wrist landmark 0) fall inside face core
         core_x1, core_x2 = fx + int(fw * 0.1), fx + int(fw * 0.9)
         core_y1, core_y2 = fy + int(fh * 0.1), fy + int(fh * 0.9)
 
-        # Landmarks: 0 (wrist), 9 (middle MCP), 12 (middle tip)
         for idx in [0, 9, 12]:
             if idx < len(hand.landmarks):
                 lx, ly = hand.landmarks[idx]
@@ -308,7 +291,6 @@ class GestureLockManager:
         face_bbox: Tuple[int, int, int, int],
         hands: List[HandInfo],
     ) -> bool:
-        """Check if any detected hand is covering the face."""
         for h in hands:
             if self._hand_covers_face(face_bbox, h):
                 return True
@@ -316,19 +298,10 @@ class GestureLockManager:
 
     def update(
         self,
-        subjects: List[Tuple[int, Tuple[int, int, int, int]]],  # list of (subject_id, bbox)
+        subjects: List[Tuple[int, Tuple[int, int, int, int]]],
         hands: List[HandInfo],
     ) -> Tuple[Optional[int], str]:
-        """
-        Update gesture locking state.
-
-        :param subjects: List of (subject_id, face_bbox).
-        :param hands: List of detected HandInfo objects.
-        :return: (locked_subject_id, status_message)
-        """
-        # Case 1: A subject is currently locked -> Listen for "Cover Face" to unlock
         if self.locked_subject_id is not None:
-            # Find the locked subject's bbox
             locked_face = None
             for sid, bbox in subjects:
                 if sid == self.locked_subject_id:
@@ -336,7 +309,6 @@ class GestureLockManager:
                     break
 
             if locked_face is not None:
-                # Check for cover face gesture
                 if self._is_face_covered(locked_face, hands):
                     self._unlock_counter += 1
                     self.unlock_progress = min(1.0, self._unlock_counter / self.unlock_required_frames)
@@ -351,7 +323,6 @@ class GestureLockManager:
 
             return self.locked_subject_id, f"LOCKED: Subject #{self.locked_subject_id}"
 
-        # Case 2: No subject is locked -> Listen for "Two Hands Up" to lock
         best_candidate: Optional[int] = None
         for sid, bbox in subjects:
             if self._is_two_hands_up(bbox, hands):
@@ -373,7 +344,6 @@ class GestureLockManager:
             return None, f"LOCKING SUBJECT #{best_candidate}... {int(self.lock_progress * 100)}%"
 
         else:
-            # No candidate gesture detected: decay lock counter
             self._lock_counter = max(0, self._lock_counter - 1)
             self.lock_progress = self._lock_counter / self.lock_required_frames
             if self._lock_counter == 0:

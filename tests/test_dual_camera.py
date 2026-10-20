@@ -3,26 +3,22 @@ Unit and integration tests for Dual Camera tracking, gesture triggers, Visual Re
 and Automatic Master Handoff.
 """
 
-from pathlib import Path
 import math
 import cv2
 import numpy as np
 import pytest
 
-from trajectory_gestures import HandTrajectory, DualCameraGestureRecognizer, GestureEvent
-from dual_camera import DualCameraCoordinator, CameraState
-from face_tracker import FaceTrackResult, SubjectTrack
-from stabilizer import FaceTrackStabilizer
-from reid import AppearanceReID
-
-
-@pytest.fixture(scope="session")
-def sample_image():
-    img_path = Path(__file__).parent / "sample_face.jpg"
-    assert img_path.is_file(), f"Sample image not found at {img_path}"
-    img = cv2.imread(str(img_path))
-    assert img is not None
-    return img
+from face_tracker import (
+    HandTrajectory,
+    DualCameraGestureRecognizer,
+    GestureEvent,
+    DualCameraCoordinator,
+    CameraState,
+    FaceTrackResult,
+    SubjectTrack,
+    FaceTrackStabilizer,
+    AppearanceReID,
+)
 
 
 def test_single_camera_is_always_master_and_engaged():

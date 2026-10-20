@@ -2,13 +2,11 @@
 Unit tests for OneEuroFilter, PointStabilizer, BoxStabilizer, and FaceTrackStabilizer.
 """
 
-import math
 import random
-import time
 import numpy as np
 import pytest
 
-from stabilizer import (
+from face_tracker import (
     OneEuroFilter,
     PointStabilizer,
     BoxStabilizer,

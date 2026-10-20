@@ -21,9 +21,9 @@ from typing import Dict, List, Optional, Tuple, Any
 import cv2
 import numpy as np
 
-from face_tracker import FaceTracker, FaceTrackResult, SubjectTrack
-from trajectory_gestures import DualCameraGestureRecognizer, GestureEvent
-from reid import AppearanceReID
+from .tracker import FaceTracker, FaceTrackResult, SubjectTrack
+from .trajectory import DualCameraGestureRecognizer, GestureEvent
+from .reid import AppearanceReID
 
 
 @dataclass
@@ -62,7 +62,6 @@ class DualCameraCoordinator:
         self.handoff_cooldown_sec: float = 1.0
 
         if self.num_cameras == 1:
-            # Single camera: ALWAYS MASTER and ALWAYS ENGAGED
             self.cameras: Dict[str, CameraState] = {
                 "primary": CameraState(
                     name="Primary Camera",
@@ -73,7 +72,6 @@ class DualCameraCoordinator:
                 )
             }
         else:
-            # Dual camera: Left and Right
             self.cameras: Dict[str, CameraState] = {
                 "left": CameraState(
                     name="Left Camera",
@@ -163,20 +161,16 @@ class DualCameraCoordinator:
         m_frame = master_state.last_frame
         f_frame = follower_state.last_frame
 
-        # CASE 1: Master has active visual lock on the subject
         if m_res is not None and m_res.found and m_res.bbox and m_frame is not None:
-            # Update target visual appearance signature
             sig = self.reid.extract_signature(m_frame, m_res.bbox)
             if sig is not None:
                 self.target_signature = sig
-                self.target_signature_expiry = current_time + 6.0  # Buffer persists across transitions
+                self.target_signature_expiry = current_time + 6.0
 
-            # Synchronize Follower target to this subject
             if follower_state.is_engaged and f_res is not None and f_res.all_subjects and f_frame is not None:
                 best_subject: Optional[SubjectTrack] = None
                 best_similarity = 0.0
 
-                # 1. Match via visual appearance signature
                 for subj in f_res.all_subjects:
                     subj_sig = self.reid.extract_signature(f_frame, subj.bbox)
                     if subj_sig is not None and self.target_signature is not None:
@@ -185,7 +179,6 @@ class DualCameraCoordinator:
                             best_similarity = sim
                             best_subject = subj
 
-                # 2. Fallback to spatial proximity if appearance is close or single candidate
                 if best_subject is None or best_similarity < self.reid.similarity_threshold:
                     f_frame_w = f_frame.shape[1]
                     f_frame_h = f_frame.shape[0]
@@ -208,8 +201,6 @@ class DualCameraCoordinator:
                     match_percent = int(best_similarity * 100) if best_similarity > 0 else 90
                     f_res.gesture_status = f"SYNCED TO MASTER (RE-ID {match_percent}%)"
 
-        # CASE 2: Master LOST the subject (Subject moved out of Master's FoV)
-        # Check if Follower can see the subject and execute AUTOMATIC MASTER HANDOFF!
         elif (m_res is None or not m_res.found) and follower_state.is_engaged:
             if (
                 self.target_signature is not None
@@ -229,11 +220,8 @@ class DualCameraCoordinator:
                             best_sim = sim
                             best_candidate = subj
 
-                # Verify visual appearance match exceeds threshold
                 if best_candidate is not None and best_sim >= self.reid.similarity_threshold:
-                    # Check handoff cooldown to avoid thrashing at boundary
                     if (current_time - self.last_handoff_time) > self.handoff_cooldown_sec:
-                        # --- EXECUTE AUTOMATIC MASTER HANDOFF ---
                         follower_state.is_master = True
                         master_state.is_master = False
                         self.last_handoff_time = current_time
@@ -257,14 +245,9 @@ class DualCameraCoordinator:
         tracker_dict: Dict[str, FaceTracker],
         timestamp: Optional[float] = None,
     ) -> Dict[str, Tuple[np.ndarray, FaceTrackResult]]:
-        """
-        Process incoming frame(s), run gesture recognition, apply master synchronization & handoff,
-        and render individual camera HUDs.
-        """
         now = timestamp if timestamp is not None else time.time()
         results: Dict[str, Tuple[np.ndarray, FaceTrackResult]] = {}
 
-        # 1. Process each camera stream through its tracker
         for role_key, cam_state in self.cameras.items():
             frame = frame_dict.get(role_key)
             tracker = tracker_dict.get(role_key)
@@ -275,7 +258,6 @@ class DualCameraCoordinator:
             track_result = tracker.track(frame, timestamp=now)
             cam_state.last_result = track_result
 
-        # 2. Extract hands from active/engaged camera to evaluate control gestures
         gesture_cam_key = (
             "primary"
             if self.num_cameras == 1
@@ -308,7 +290,6 @@ class DualCameraCoordinator:
             if event is not None:
                 self.handle_gesture_event(event)
 
-        # 3. Master / Follower Target Synchronization & Automatic Handoff
         if self.num_cameras > 1:
             master_key = None
             follower_key = None
@@ -326,7 +307,6 @@ class DualCameraCoordinator:
                     current_time=now,
                 )
 
-        # 4. Render Annotations & Overlays for each camera
         for role_key, cam_state in self.cameras.items():
             frame = cam_state.last_frame
             tracker = tracker_dict[role_key]
@@ -347,7 +327,6 @@ class DualCameraCoordinator:
         return results
 
     def _render_disengaged_overlay(self, frame: np.ndarray, state: CameraState) -> np.ndarray:
-        """Create a desaturated standby screen for disengaged cameras."""
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         dimmed = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
         dimmed = cv2.multiply(dimmed, np.array([0.45, 0.45, 0.45]))
@@ -412,7 +391,6 @@ class DualCameraCoordinator:
         return dimmed
 
     def _draw_camera_role_badge(self, img: np.ndarray, state: CameraState):
-        """Draw top banner with camera identity, role (Master/Follower), and engage status."""
         h, w, _ = img.shape
         x0 = w - 240
         y0 = 15
@@ -447,7 +425,6 @@ class DualCameraCoordinator:
         self,
         annotated_dict: Dict[str, np.ndarray],
     ) -> np.ndarray:
-        """Compose a unified side-by-side split screen for dual camera feeds."""
         if self.num_cameras == 1 or "primary" in annotated_dict:
             img = list(annotated_dict.values())[0]
             self._render_global_notification(img)
@@ -478,7 +455,6 @@ class DualCameraCoordinator:
         return composite
 
     def _render_global_notification(self, img: np.ndarray):
-        """Render animated notification banner for gesture and handoff events."""
         now = time.time()
         if self.notification_text and now < self.notification_expiry:
             h, w, _ = img.shape
