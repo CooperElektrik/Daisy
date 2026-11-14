@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Convenience launcher for face-tracker CLI."""
+"""Convenience launcher for Daisy CLI."""
 
-from face_tracker.cli import main
+from daisy.cli import main
 
 if __name__ == "__main__":
     main()

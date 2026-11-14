@@ -1,5 +1,5 @@
 """
-Shared pytest fixtures for the face_tracker test suite.
+Shared pytest fixtures for the daisy test suite.
 """
 
 from pathlib import Path

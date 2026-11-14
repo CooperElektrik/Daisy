@@ -40,4 +40,4 @@ jobs:
 
       - name: Verify CLI entry point
         run: |
-          face-tracker --help
+          daisy --help

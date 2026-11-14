@@ -3,19 +3,18 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "mediapipe-face-tracker"
+name = "Daisy"
 version = "0.1.0"
-description = "Real-time face tracking and (x, y) coordinate pointer using MediaPipe with 1€ filter stabilization, dual-camera coordination, and gesture controls"
+description = "Daisy: Real-time face tracking and (x, y) coordinate pointer using MediaPipe with 1€ filter stabilization"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
 keywords = [
+    "daisy",
     "mediapipe",
     "face-tracking",
     "computer-vision",
     "opencv",
-    "dual-camera",
-    "gesture-recognition",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -40,7 +39,7 @@ dev = [
 ]
 
 [project.scripts]
-face-tracker = "face_tracker.cli:main"
+daisy = "daisy.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
