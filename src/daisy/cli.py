@@ -8,11 +8,26 @@ import argparse
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
-import cv2
+if TYPE_CHECKING:
+    import cv2
 
-from .tracker import FaceTracker
+    from .tracker import FaceTracker
+
+
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {value!r}")
+    return parsed
+
+
+def _positive_float(value: str) -> float:
+    parsed = float(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive number, got {value!r}")
+    return parsed
 
 
 def parse_args(argv: Optional[list] = None, prog: str = "daisy") -> argparse.Namespace:
@@ -26,6 +41,24 @@ def parse_args(argv: Optional[list] = None, prog: str = "daisy") -> argparse.Nam
         type=int,
         default=0,
         help="Webcam device index (default: 0).",
+    )
+    parser.add_argument(
+        "--width",
+        type=_positive_int,
+        default=None,
+        help="Requested webcam capture width in pixels.",
+    )
+    parser.add_argument(
+        "--height",
+        type=_positive_int,
+        default=None,
+        help="Requested webcam capture height in pixels.",
+    )
+    parser.add_argument(
+        "--fps",
+        type=_positive_float,
+        default=None,
+        help="Requested webcam capture framerate (FPS).",
     )
     group.add_argument(
         "--video",
@@ -97,16 +130,30 @@ def parse_args(argv: Optional[list] = None, prog: str = "daisy") -> argparse.Nam
     return parser.parse_args(argv)
 
 
-def process_image(args: argparse.Namespace, tracker: FaceTracker) -> None:
+def _create_video_writer(output_path: str, cap: cv2.VideoCapture) -> cv2.VideoWriter:
+    import cv2
+
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 480
+    stream_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    return cv2.VideoWriter(output_path, fourcc, stream_fps, (width, height))
+
+
+def process_image(args: argparse.Namespace, tracker: FaceTracker) -> int:
+    import cv2
+
+    from .overlay import draw_pointer
+
     image_path = Path(args.image)
     if not image_path.is_file():
         print(f"Error: Image file not found: {image_path}", file=sys.stderr)
-        sys.exit(1)
+        return 1
 
     frame = cv2.imread(str(image_path))
     if frame is None:
         print(f"Error: Failed to read image: {image_path}", file=sys.stderr)
-        sys.exit(1)
+        return 1
 
     result = tracker.track(frame)
     if result.found:
@@ -117,7 +164,7 @@ def process_image(args: argparse.Namespace, tracker: FaceTracker) -> None:
     else:
         print("[NOT FOUND] No face detected in image.")
 
-    annotated = tracker.draw_pointer(frame, result)
+    annotated = draw_pointer(frame, result)
     save_path = args.save_output or f"output_{image_path.name}"
     cv2.imwrite(save_path, annotated)
     print(f"Saved annotated image to: {save_path}")
@@ -128,44 +175,67 @@ def process_image(args: argparse.Namespace, tracker: FaceTracker) -> None:
         cv2.waitKey(0)
         cv2.destroyAllWindows()
 
+    return 0
 
-def process_stream(args: argparse.Namespace, tracker: FaceTracker) -> None:
+
+def process_stream(args: argparse.Namespace, tracker: FaceTracker) -> int:
+    import cv2
+
+    from .overlay import draw_pointer
+
     source = args.video if args.video is not None else args.camera
     cap = cv2.VideoCapture(source)
     if not cap.isOpened():
         print(f"Error: Unable to open video source: {source}", file=sys.stderr)
-        sys.exit(1)
+        return 1
 
-    writer = None
-    if args.save_output:
-        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
-        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 480
-        stream_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        writer = cv2.VideoWriter(args.save_output, fourcc, stream_fps, (width, height))
+    if args.video is None:
+        if args.width is not None:
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
+        if args.height is not None:
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
+        if args.fps is not None:
+            cap.set(cv2.CAP_PROP_FPS, args.fps)
 
+    writer = _create_video_writer(args.save_output, cap) if args.save_output else None
     frame_count = 0
-    prev_time = time.time()
+    prev_time: Optional[float] = None
+    last_process_time: Optional[float] = None
+    min_frame_interval = (1.0 / args.fps) if (args.fps is not None and args.video is None) else 0.0
     fps = 0.0
 
     try:
         while True:
-            curr_time = time.time()
-            dt = curr_time - prev_time
-            if dt > 0:
-                fps = 0.9 * fps + 0.1 * (1.0 / dt) if fps > 0 else 1.0 / dt
-            prev_time = curr_time
-
             ret, frame = cap.read()
             if not ret:
                 break
+
+            curr_time = time.time()
+            if (
+                min_frame_interval > 0.0
+                and last_process_time is not None
+                and (curr_time - last_process_time) < min_frame_interval
+            ):
+                if not args.headless:
+                    key = cv2.waitKey(1) & 0xFF
+                    if key in (ord("q"), 27):
+                        print("\nQuit requested by user.")
+                        break
+                continue
+
+            if prev_time is not None:
+                dt = curr_time - prev_time
+                if dt > 0:
+                    fps = 0.9 * fps + 0.1 * (1.0 / dt) if fps > 0 else 1.0 / dt
+            prev_time = curr_time
+            last_process_time = curr_time
             frame_count += 1
 
             if args.flip and args.video is None:
                 frame = cv2.flip(frame, 1)
 
             result = tracker.track(frame, timestamp=curr_time)
-            annotated = tracker.draw_pointer(frame, result)
+            annotated = draw_pointer(frame, result)
 
             if args.print_coords:
                 pt_str = f"({result.x}, {result.y})" if result.found else "---"
@@ -195,18 +265,20 @@ def process_stream(args: argparse.Namespace, tracker: FaceTracker) -> None:
         if not args.headless:
             cv2.destroyAllWindows()
 
+    return 0
+
 
 def main(argv: Optional[list] = None) -> int:
     args = parse_args(argv)
+    from .tracker import FaceTracker
+
     with FaceTracker(
         min_detection_confidence=args.conf,
         delegate=args.device,
     ) as tracker:
         if args.image:
-            process_image(args, tracker)
-        else:
-            process_stream(args, tracker)
-    return 0
+            return process_image(args, tracker)
+        return process_stream(args, tracker)
 
 
 if __name__ == "__main__":

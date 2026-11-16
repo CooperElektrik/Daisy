@@ -11,9 +11,8 @@ from __future__ import annotations
 import math
 import time
 import urllib.request
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import mediapipe as mp
@@ -25,7 +24,9 @@ from mediapipe.tasks.python.vision import (
     RunningMode,
 )
 
+from .overlay import draw_pointer as _render_pointer
 from .stabilizer import FaceTrackStabilizer
+from .types import BBox, Detection, FaceTrackResult, Point, SubjectTrack
 
 DEFAULT_FACE_MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/face_detector/"
@@ -54,35 +55,6 @@ def ensure_face_model_exists(
     return path
 
 
-@dataclass
-class SubjectTrack:
-    """State for an individually tracked subject across frames."""
-
-    id: int
-    bbox: Tuple[int, int, int, int]
-    target: Tuple[int, int]
-    confidence: float
-    stabilizer: FaceTrackStabilizer
-    lost_frames: int = 0
-    is_coasting: bool = False
-
-
-@dataclass
-class FaceTrackResult:
-    """Encapsulates face tracking results for a single frame."""
-
-    found: bool = False
-    x: int = 0
-    y: int = 0
-    norm_x: float = 0.0
-    norm_y: float = 0.0
-    bbox: Optional[Tuple[int, int, int, int]] = None
-    confidence: float = 0.0
-    is_coasting: bool = False
-    subject_id: Optional[int] = None
-    all_subjects: List[SubjectTrack] = field(default_factory=list)
-
-
 class MultiSubjectManager:
     """Maintains consistent subject IDs and stabilized center targets across frames."""
 
@@ -101,89 +73,104 @@ class MultiSubjectManager:
         self.tracks: Dict[int, SubjectTrack] = {}
 
     @staticmethod
-    def _bbox_center(bbox: Tuple[int, int, int, int]) -> Tuple[int, int]:
+    def _bbox_center(bbox: BBox) -> Point:
         bx, by, bw, bh = bbox
         return (bx + bw // 2, by + bh // 2)
 
+    def _new_stabilizer(self) -> FaceTrackStabilizer:
+        return FaceTrackStabilizer(
+            min_cutoff=self.min_cutoff,
+            beta=self.beta,
+            deadband=self.deadband,
+            max_lost_frames=self.max_lost_frames,
+        )
+
+    def _stabilize_detection(
+        self,
+        stabilizer: FaceTrackStabilizer,
+        det: Detection,
+        timestamp: float,
+    ) -> Tuple[BBox, Point, float]:
+        raw_cx, raw_cy = self._bbox_center(det.bbox)
+        _, sx, sy, sbbox, conf = stabilizer.stabilize(
+            found=True,
+            raw_x=raw_cx,
+            raw_y=raw_cy,
+            raw_bbox=det.bbox,
+            raw_confidence=det.confidence,
+            timestamp=timestamp,
+        )
+        return sbbox or det.bbox, (sx, sy), conf
+
+    def _match_detections(
+        self, raw_detections: List[Detection]
+    ) -> Tuple[Dict[int, int], set[int]]:
+        """Return (track_id -> det_idx mapping, matched detection indices)."""
+        matched_tracks: Dict[int, int] = {}
+        matched_dets: set[int] = set()
+
+        if not self.tracks or not raw_detections:
+            return matched_tracks, matched_dets
+
+        candidates = []
+        for det_idx, det in enumerate(raw_detections):
+            dcx, dcy = self._bbox_center(det.bbox)
+            for tid, track in self.tracks.items():
+                tbx, tby, tbw, tbh = track.bbox
+                tcx, tcy = self._bbox_center(track.bbox)
+                dist = math.hypot(dcx - tcx, dcy - tcy)
+                if dist < max(tbw, tbh) * 1.8:
+                    candidates.append((dist, det_idx, tid))
+
+        candidates.sort(key=lambda c: c[0])
+        for _, det_idx, tid in candidates:
+            if det_idx in matched_dets or tid in matched_tracks:
+                continue
+            matched_dets.add(det_idx)
+            matched_tracks[tid] = det_idx
+
+        return matched_tracks, matched_dets
+
     def update(
         self,
-        raw_detections: List[Dict[str, Any]],
+        raw_detections: List[Detection],
         timestamp: float,
     ) -> List[SubjectTrack]:
         """Match new raw detections to existing tracks and coast/prune lost tracks."""
-        matched_track_ids = set()
-        matched_det_indices = set()
+        matched_tracks, matched_dets = self._match_detections(raw_detections)
+        active_track_ids = set(matched_tracks.keys())
 
-        if self.tracks and raw_detections:
-            candidates = []
-            for det_idx, det in enumerate(raw_detections):
-                dcx, dcy = self._bbox_center(det["bbox"])
-                for tid, track in self.tracks.items():
-                    tbx, tby, tbw, tbh = track.bbox
-                    tcx, tcy = tbx + tbw // 2, tby + tbh // 2
-                    dist = math.hypot(dcx - tcx, dcy - tcy)
-                    if dist < max(tbw, tbh) * 1.8:
-                        candidates.append((dist, det_idx, tid))
-
-            candidates.sort(key=lambda c: c[0])
-            for _, det_idx, tid in candidates:
-                if det_idx in matched_det_indices or tid in matched_track_ids:
-                    continue
-                matched_det_indices.add(det_idx)
-                matched_track_ids.add(tid)
-
-                det = raw_detections[det_idx]
-                track = self.tracks[tid]
-                track.lost_frames = 0
-                raw_cx, raw_cy = self._bbox_center(det["bbox"])
-
-                _, sx, sy, sbbox, conf = track.stabilizer.stabilize(
-                    found=True,
-                    raw_x=raw_cx,
-                    raw_y=raw_cy,
-                    raw_bbox=det["bbox"],
-                    raw_confidence=det["confidence"],
-                    timestamp=timestamp,
-                )
-                track.bbox = sbbox or det["bbox"]
-                track.target = (sx, sy)
-                track.confidence = conf
-                track.is_coasting = False
+        for tid, det_idx in matched_tracks.items():
+            track = self.tracks[tid]
+            sbbox, target, conf = self._stabilize_detection(
+                track.stabilizer, raw_detections[det_idx], timestamp
+            )
+            track.bbox = sbbox
+            track.target = target
+            track.confidence = conf
+            track.lost_frames = 0
+            track.is_coasting = False
 
         for det_idx, det in enumerate(raw_detections):
-            if det_idx in matched_det_indices:
+            if det_idx in matched_dets:
                 continue
             sid = self.next_subject_id
             self.next_subject_id += 1
-
-            stabilizer = FaceTrackStabilizer(
-                min_cutoff=self.min_cutoff,
-                beta=self.beta,
-                deadband=self.deadband,
-                max_lost_frames=self.max_lost_frames,
-            )
-            raw_cx, raw_cy = self._bbox_center(det["bbox"])
-            _, sx, sy, sbbox, conf = stabilizer.stabilize(
-                found=True,
-                raw_x=raw_cx,
-                raw_y=raw_cy,
-                raw_bbox=det["bbox"],
-                raw_confidence=det["confidence"],
-                timestamp=timestamp,
-            )
+            active_track_ids.add(sid)
+            stabilizer = self._new_stabilizer()
+            sbbox, target, conf = self._stabilize_detection(stabilizer, det, timestamp)
             self.tracks[sid] = SubjectTrack(
                 id=sid,
-                bbox=sbbox or det["bbox"],
-                target=(sx, sy),
+                bbox=sbbox,
+                target=target,
                 confidence=conf,
                 stabilizer=stabilizer,
             )
 
         dead_tracks = []
         for tid, track in self.tracks.items():
-            if tid in matched_track_ids:
+            if tid in active_track_ids:
                 continue
-            track.lost_frames += 1
             is_tracked, sx, sy, _, conf = track.stabilizer.stabilize(
                 found=False,
                 raw_x=track.target[0],
@@ -193,6 +180,7 @@ class MultiSubjectManager:
                 timestamp=timestamp,
             )
             if is_tracked:
+                track.lost_frames = track.stabilizer.lost_frames_count
                 track.target = (sx, sy)
                 track.confidence = conf
                 track.is_coasting = True
@@ -215,10 +203,18 @@ class FaceTracker:
         min_suppression_threshold: float = 0.3,
         max_lost_frames: int = 5,
         delegate: str = "auto",
+        min_cutoff: float = 1.2,
+        beta: float = 0.06,
+        deadband: float = 0.8,
     ):
         self.model_path = ensure_face_model_exists(model_path)
         self.delegate_request = delegate.lower()
-        self.multi_manager = MultiSubjectManager(max_lost_frames=max_lost_frames)
+        self.multi_manager = MultiSubjectManager(
+            min_cutoff=min_cutoff,
+            beta=beta,
+            deadband=deadband,
+            max_lost_frames=max_lost_frames,
+        )
         self.detector, self.actual_delegate = self._create_detector(
             min_detection_confidence=min_detection_confidence,
             min_suppression_threshold=min_suppression_threshold,
@@ -286,9 +282,9 @@ class FaceTracker:
     def reset_smoothing(self) -> None:
         self.multi_manager.tracks.clear()
 
-    def track(self, frame: np.ndarray, timestamp: Optional[float] = None) -> FaceTrackResult:
-        now = timestamp if timestamp is not None else time.time()
-        h, w, _ = frame.shape
+    def detect(self, frame: np.ndarray) -> List[Detection]:
+        """Run MediaPipe face detection on a BGR frame and return pixel-space detections."""
+        h, w = frame.shape[:2]
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
 
@@ -304,27 +300,39 @@ class FaceTracker:
                 force_cpu=True,
             )
             detection_result = self.detector.detect(mp_image)
-        raw_detections: List[Dict[str, Any]] = []
 
-        if detection_result.detections:
-            for det in detection_result.detections:
-                bbox_proto = det.bounding_box
-                score = float(det.categories[0].score) if det.categories else 1.0
-                bx = max(0, int(bbox_proto.origin_x))
-                by = max(0, int(bbox_proto.origin_y))
-                bw = min(w - bx, int(bbox_proto.width))
-                bh = min(h - by, int(bbox_proto.height))
-                if bw > 0 and bh > 0:
-                    raw_detections.append({
-                        "bbox": (bx, by, bw, bh),
-                        "confidence": score,
-                    })
+        detections: List[Detection] = []
+        if not detection_result.detections:
+            return detections
+
+        for det in detection_result.detections:
+            bbox_proto = det.bounding_box
+            score = float(det.categories[0].score) if det.categories else 1.0
+            bx = max(0, int(bbox_proto.origin_x))
+            by = max(0, int(bbox_proto.origin_y))
+            bw = min(w - bx, int(bbox_proto.width))
+            bh = min(h - by, int(bbox_proto.height))
+            if bw > 0 and bh > 0:
+                detections.append(Detection(bbox=(bx, by, bw, bh), confidence=score))
+
+        return detections
+
+    @staticmethod
+    def _select_primary(subjects: List[SubjectTrack]) -> SubjectTrack:
+        """Select the primary subject (largest bounding box area)."""
+        return max(subjects, key=lambda s: s.bbox[2] * s.bbox[3])
+
+    def track(self, frame: np.ndarray, timestamp: Optional[float] = None) -> FaceTrackResult:
+        """Detect faces, update multi-subject tracks, and return stabilized primary result."""
+        now = timestamp if timestamp is not None else time.time()
+        h, w = frame.shape[:2]
+        raw_detections = self.detect(frame)
 
         active_subjects = self.multi_manager.update(raw_detections, now)
         if not active_subjects:
             return FaceTrackResult(found=False)
 
-        primary = max(active_subjects, key=lambda s: s.bbox[2] * s.bbox[3])
+        primary = self._select_primary(active_subjects)
         tx, ty = primary.target
         norm_x = float(np.clip(tx / max(w, 1), 0.0, 1.0))
         norm_y = float(np.clip(ty / max(h, 1), 0.0, 1.0))
@@ -350,21 +358,4 @@ class FaceTracker:
         show_target: bool = True,
     ) -> np.ndarray:
         """Render minimal bounding box(es) and face center target point on a copy of frame."""
-        annotated = frame.copy()
-        if not result.found:
-            return annotated
-
-        if show_bbox:
-            for s in result.all_subjects:
-                is_primary = (s.id == result.subject_id)
-                bx, by, bw, bh = s.bbox
-                color = (0, 255, 127) if is_primary else (130, 130, 130)
-                thickness = 2 if is_primary else 1
-                cv2.rectangle(annotated, (bx, by), (bx + bw, by + bh), color, thickness, cv2.LINE_AA)
-
-        if show_target:
-            tx, ty = result.x, result.y
-            cv2.circle(annotated, (tx, ty), 5, (0, 255, 255), -1, cv2.LINE_AA)
-            cv2.circle(annotated, (tx, ty), 9, (0, 255, 255), 1, cv2.LINE_AA)
-
-        return annotated
+        return _render_pointer(frame, result, show_bbox=show_bbox, show_target=show_target)

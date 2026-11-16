@@ -5,9 +5,12 @@ Unit and integration tests for Daisy FaceTracker.
 import numpy as np
 
 from daisy import (
+    Detection,
     FaceTracker,
+    draw_pointer,
     ensure_face_model_exists,
 )
+from daisy.tracker import MultiSubjectManager
 
 
 def test_ensure_model_exists():
@@ -104,3 +107,27 @@ def test_draw_pointer_minimal_overlay(sample_image):
 
         assert annotated.shape == sample_image.shape
         assert not np.array_equal(annotated, sample_image)
+        assert np.array_equal(annotated, draw_pointer(sample_image, result))
+
+
+def test_detect_and_multi_subject_manager(sample_image):
+    with FaceTracker(delegate="cpu") as tracker:
+        detections = tracker.detect(sample_image)
+        assert len(detections) >= 1
+        assert isinstance(detections[0], Detection)
+        assert detections[0].confidence > 0.0
+
+    manager = MultiSubjectManager(max_lost_frames=1)
+    det = Detection(bbox=(100, 100, 80, 80), confidence=0.95)
+    tracks = manager.update([det], timestamp=0.0)
+    assert len(tracks) == 1
+    assert tracks[0].id == 1
+    assert tracks[0].lost_frames == 0
+
+    coasted = manager.update([], timestamp=0.033)
+    assert len(coasted) == 1
+    assert coasted[0].is_coasting is True
+    assert coasted[0].lost_frames == 1
+
+    pruned = manager.update([], timestamp=0.066)
+    assert pruned == []

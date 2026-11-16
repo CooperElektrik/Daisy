@@ -84,6 +84,7 @@ Press `q` or `ESC` to quit the GUI window.
 
 ```text
 usage: daisy [-h] [--camera CAMERA | --video VIDEO | --image IMAGE]
+             [--width WIDTH] [--height HEIGHT] [--fps FPS]
              [--device {auto,cpu,gpu}] [--conf CONF] [--flip] [--no-flip]
              [--headless] [--save-output SAVE_OUTPUT] [--max-frames MAX_FRAMES]
              [--print-coords] [--no-print-coords]
@@ -92,6 +93,9 @@ usage: daisy [-h] [--camera CAMERA | --video VIDEO | --image IMAGE]
 | Argument | Description | Default |
 |---|---|---|
 | `--camera INDEX` | Webcam device index | `0` |
+| `--width PX` | Requested webcam capture width in pixels | `None` |
+| `--height PX` | Requested webcam capture height in pixels | `None` |
+| `--fps FPS` | Requested webcam capture framerate (FPS) | `None` |
 | `--video PATH` | Input video file path | `None` |
 | `--image PATH` | Input image file path | `None` |
 | `--device DELEGATE` | Inference delegate: `auto`, `cpu`, or `gpu` (falls back to CPU on error) | `auto` |
