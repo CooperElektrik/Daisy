@@ -19,6 +19,9 @@ build/
 dist/
 *.egg-info/
 
+# PlatformIO
+.pio/
+
 # Project output files & videos
 output/
 *.mp4

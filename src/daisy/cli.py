@@ -72,6 +72,18 @@ def parse_args(argv: Optional[list] = None, prog: str = "daisy") -> argparse.Nam
         default=None,
         help="Path to an input image file for single-frame tracking.",
     )
+    group.add_argument(
+        "--serial",
+        type=str,
+        default=None,
+        help="Serial port for ESP32-CAM JPEG stream (e.g., /dev/ttyUSB0).",
+    )
+    parser.add_argument(
+        "--baud",
+        type=_positive_int,
+        default=921600,
+        help="Serial baudrate when using --serial (default: 921600).",
+    )
 
     parser.add_argument(
         "--device",
@@ -183,13 +195,20 @@ def process_stream(args: argparse.Namespace, tracker: FaceTracker) -> int:
 
     from .overlay import draw_pointer
 
-    source = args.video if args.video is not None else args.camera
-    cap = cv2.VideoCapture(source)
+    if args.serial is not None:
+        from .serial_capture import SerialCapture
+
+        source = args.serial
+        cap = SerialCapture(args.serial, baudrate=args.baud)
+    else:
+        source = args.video if args.video is not None else args.camera
+        cap = cv2.VideoCapture(source)
+
     if not cap.isOpened():
         print(f"Error: Unable to open video source: {source}", file=sys.stderr)
         return 1
 
-    if args.video is None:
+    if args.video is None and args.serial is None:
         if args.width is not None:
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
         if args.height is not None:
@@ -197,7 +216,7 @@ def process_stream(args: argparse.Namespace, tracker: FaceTracker) -> int:
         if args.fps is not None:
             cap.set(cv2.CAP_PROP_FPS, args.fps)
 
-    writer = _create_video_writer(args.save_output, cap) if args.save_output else None
+    writer = _create_video_writer(args.save_output, cap) if (args.save_output and args.serial is None) else None
     frame_count = 0
     prev_time: Optional[float] = None
     last_process_time: Optional[float] = None
