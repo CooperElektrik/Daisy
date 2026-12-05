@@ -14,11 +14,23 @@ Real-time face tracking and `(x, y)` center coordinate pointer built with Google
 git clone https://github.com/CooperElektrik/Daisy.git
 cd Daisy
 
+./install.sh
+source .venv/bin/activate
+```
+
+Pass `--esp32` to `./install.sh` if you also want PlatformIO CLI installed for building/flashing the ESP32-CAM firmware, or `--test` to run the test suite right after setup.
+
+<details>
+<summary>Manual installation</summary>
+
+```bash
 python3 -m venv .venv
 source .venv/bin/activate
 
 pip install -e ".[dev]"
 ```
+
+</details>
 
 The MediaPipe face detector model is downloaded automatically on first run.
 
